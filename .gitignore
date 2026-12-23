@@ -52,3 +52,7 @@ references/
 ._*
 vmlinux.h.tmp
 ebpf/vmlinux.h.tmp
+
+# Agent harness & internal scratchpads
+.antigravity/
+AGENTS.md

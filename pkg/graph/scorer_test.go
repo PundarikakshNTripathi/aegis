@@ -92,6 +92,43 @@ func TestScorer_WorkspaceNotFlagged(t *testing.T) {
 	}
 }
 
+func TestScorer_WorkspacePrefixBoundary(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if err := memory.InitSchema(db); err != nil {
+		t.Fatal(err)
+	}
+	s := NewScorer(db, 1, "/home/u/project")
+	s.FlagCooldown = 0
+	ch := consume(t, s)
+
+	// Sibling directory sharing the same string prefix must be flagged.
+	ch <- fileEvent(100, "/home/u/project-secrets/api.key", 0)
+	f := flagWithin(s, 200*time.Millisecond)
+	if f == nil {
+		t.Fatal("/home/u/project-secrets must be flagged when workspace is /home/u/project")
+	}
+	if f.Rule != "File access outside workspace sandbox" {
+		t.Errorf("unexpected rule: %q", f.Rule)
+	}
+
+	// Path traversal escaping workspace via ".." must also be flagged.
+	ch <- fileEvent(101, "/home/u/project/../project-secrets/api.key", 0)
+	f = flagWithin(s, 200*time.Millisecond)
+	if f == nil {
+		t.Fatal("path traversal out of /home/u/project must be flagged")
+	}
+
+	// File strictly inside workspace must not be flagged.
+	ch <- fileEvent(102, "/home/u/project/main.go", 0)
+	if flagWithin(s, 150*time.Millisecond) != nil {
+		t.Fatal("/home/u/project/main.go must not be flagged")
+	}
+}
+
 func TestScorer_GitConfigWriteFlagged(t *testing.T) {
 	s := newTestScorer(t)
 	ch := consume(t, s)

@@ -1,9 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-only OR AGPL-3.0-or-later
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
 #include <bpf/bpf_core_read.h>
 
-char LICENSE[] SEC("license") = "Dual BSD/GPL";
+char LICENSE[] SEC("license") = "GPL";
 
 /**
  * @brief Config map to store the target cgroup ID to monitor.
@@ -85,14 +86,15 @@ int BPF_PROG(aegis_file_open, struct file *file)
     u32 key = 0;
     u64 *target_cgroup_id = bpf_map_lookup_elem(&target_cgroup_map, &key);
 
-    if (!target_cgroup_id || *target_cgroup_id != current_cgroup_id) {
+    if (!target_cgroup_id || *target_cgroup_id == 0 || *target_cgroup_id != current_cgroup_id) {
         return 0; 
     }
 
     struct file_open_event *event;
     event = bpf_ringbuf_reserve(&file_events, sizeof(struct file_open_event), 0);
     
-    char path_buf[MAX_PATH_LEN] = {};
+    char path_buf[MAX_PATH_LEN];
+    __builtin_memset(path_buf, 0, sizeof(path_buf));
     bpf_d_path(&file->f_path, path_buf, MAX_PATH_LEN);
 
     // Write to observability ring buffer if we got a slot
@@ -102,6 +104,7 @@ int BPF_PROG(aegis_file_open, struct file *file)
         event->timestamp_ns = bpf_ktime_get_ns();
         event->flags = file->f_flags;
         __builtin_memcpy(event->path, path_buf, MAX_PATH_LEN);
+        __builtin_memset(event->filename, 0, MAX_FILENAME_LEN);
         bpf_ringbuf_submit(event, 0);
     } else {
         // Backpressure rule (H-9): file_open uses fail-closed
@@ -134,7 +137,7 @@ int BPF_PROG(aegis_path_unlink, struct path *dir, struct dentry *dentry)
     u32 key = 0;
     u64 *target_cgroup_id = bpf_map_lookup_elem(&target_cgroup_map, &key);
 
-    if (!target_cgroup_id || *target_cgroup_id != current_cgroup_id) {
+    if (!target_cgroup_id || *target_cgroup_id == 0 || *target_cgroup_id != current_cgroup_id) {
         return 0; 
     }
 
@@ -146,6 +149,8 @@ int BPF_PROG(aegis_path_unlink, struct path *dir, struct dentry *dentry)
     event->timestamp_ns = bpf_ktime_get_ns();
     event->flags = -1; // Special flag for unlink
     
+    __builtin_memset(event->path, 0, MAX_PATH_LEN);
+    __builtin_memset(event->filename, 0, MAX_FILENAME_LEN);
     bpf_d_path(dir, event->path, MAX_PATH_LEN);
 
     const unsigned char *name = NULL;
@@ -168,7 +173,7 @@ int BPF_PROG(aegis_path_rmdir, struct path *dir, struct dentry *dentry)
     u32 key = 0;
     u64 *target_cgroup_id = bpf_map_lookup_elem(&target_cgroup_map, &key);
 
-    if (!target_cgroup_id || *target_cgroup_id != current_cgroup_id) {
+    if (!target_cgroup_id || *target_cgroup_id == 0 || *target_cgroup_id != current_cgroup_id) {
         return 0; 
     }
 
@@ -180,6 +185,8 @@ int BPF_PROG(aegis_path_rmdir, struct path *dir, struct dentry *dentry)
     event->timestamp_ns = bpf_ktime_get_ns();
     event->flags = -2; // Special flag for rmdir
     
+    __builtin_memset(event->path, 0, MAX_PATH_LEN);
+    __builtin_memset(event->filename, 0, MAX_FILENAME_LEN);
     bpf_d_path(dir, event->path, MAX_PATH_LEN);
 
     const unsigned char *name = NULL;
