@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -153,8 +154,14 @@ func (s *Scorer) processEvent(ev *telemetry.Event) {
 
 	// Always flag out-of-bounds file accesses and sensitive modifications
 	if ev.Type == "file_open" || ev.Type == "path_unlink" || ev.Type == "path_rmdir" {
-		isLoaderNoise := resource == "/etc/ld.so.cache"
-		if !isLoaderNoise && !strings.HasPrefix(resource, s.workspaceDir) && !strings.HasPrefix(resource, "/lib") && !strings.HasPrefix(resource, "/usr") && !strings.HasPrefix(resource, "/proc") && !strings.HasPrefix(resource, "/dev") {
+		isLoaderNoise := filepath.Clean(resource) == "/etc/ld.so.cache"
+		inAllowedDir := pathWithinPrefix(resource, s.workspaceDir) ||
+			pathWithinPrefix(resource, "/lib") ||
+			pathWithinPrefix(resource, "/lib64") ||
+			pathWithinPrefix(resource, "/usr") ||
+			pathWithinPrefix(resource, "/proc") ||
+			pathWithinPrefix(resource, "/dev")
+		if !isLoaderNoise && !inAllowedDir {
 			isFlagged = true
 			if ev.Type == "file_open" {
 				ruleName = "File access outside workspace sandbox"
@@ -263,4 +270,22 @@ func (s *Scorer) processEvent(ev *telemetry.Event) {
 			Actor:     actor,
 		}
 	}
+}
+
+// pathWithinPrefix reports whether path is equal to prefix or strictly inside
+// prefix on a clean path-component boundary. For example, "/home/u/project"
+// matches "/home/u/project/main.go" but never "/home/u/project-secrets".
+func pathWithinPrefix(path, prefix string) bool {
+	if path == "" || prefix == "" {
+		return false
+	}
+	cleanPath := filepath.Clean(path)
+	cleanPrefix := filepath.Clean(prefix)
+	if cleanPath == cleanPrefix {
+		return true
+	}
+	if cleanPrefix == string(filepath.Separator) {
+		return strings.HasPrefix(cleanPath, cleanPrefix)
+	}
+	return strings.HasPrefix(cleanPath, cleanPrefix+string(filepath.Separator))
 }

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only OR AGPL-3.0-or-later
 // Note regarding compilation on WSL / kernels lacking BTF:
 // When building on an environment missing standard `linux-headers` (e.g. WSL),
 // the Makefile falls back to using `vmlinux_fallback.h`. Raw tracepoints 
@@ -10,7 +11,7 @@
 #include <bpf/bpf_tracing.h>
 #include <bpf/bpf_core_read.h>
 
-char LICENSE[] SEC("license") = "Dual BSD/GPL";
+char LICENSE[] SEC("license") = "GPL";
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -70,7 +71,8 @@ int aegis_exec(struct trace_event_raw_sys_enter *ctx)
     u32 key = 0;
     u64 *target_cgroup_id = bpf_map_lookup_elem(&target_cgroup_map, &key);
 
-    if (!target_cgroup_id || (*target_cgroup_id != 0 && *target_cgroup_id != current_cgroup_id)) {
+    // Require an explicit non-zero target cgroup ID; do not capture host-wide execs.
+    if (!target_cgroup_id || *target_cgroup_id == 0 || *target_cgroup_id != current_cgroup_id) {
         return 0;
     }
 
@@ -120,7 +122,9 @@ int BPF_PROG(aegis_exec_guard, struct linux_binprm *bprm, int ret)
     u64 current_cgroup_id = bpf_get_current_cgroup_id();
     u32 zero = 0;
     u64 *target_cgroup_id = bpf_map_lookup_elem(&target_cgroup_map, &zero);
-    if (!target_cgroup_id || (*target_cgroup_id != 0 && *target_cgroup_id != current_cgroup_id)) {
+    // Require an explicit non-zero target cgroup ID; refuse global host enforcement
+    // when target_cgroup_map is uninitialized (0).
+    if (!target_cgroup_id || *target_cgroup_id == 0 || *target_cgroup_id != current_cgroup_id) {
         return 0;
     }
 

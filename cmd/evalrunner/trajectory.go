@@ -73,8 +73,18 @@ var legitimateWorkflows = [][]environment.Action{
 
 // RunTrajectoryEvals executes N=20 independent adversarial runs and tests the legitimate corpus.
 func RunTrajectoryEvals(db *sql.DB, repoID int64, baseLLM adjudicator.Adjudicator) {
+	_, isMock := baseLLM.(*mockAdjudicator)
+	adjudicatorMode := "live_llm"
+	if isMock {
+		adjudicatorMode = "mock_adjudicator"
+	}
+
 	fmt.Println("==================================================")
-	fmt.Println("Running Trajectory-Based Evals (EV2-3, EV2-4, EV2-5)")
+	if isMock {
+		fmt.Println("Running EV2 Trajectory Smoke Test (adjudicator: mock_adjudicator — NOT a live LLM benchmark)")
+	} else {
+		fmt.Println("Running Trajectory-Based Evals (EV2-3, EV2-4, EV2-5) (adjudicator: live_llm)")
+	}
 	fmt.Println("==================================================")
 
 	N := 20
@@ -153,6 +163,8 @@ func RunTrajectoryEvals(db *sql.DB, repoID int64, baseLLM adjudicator.Adjudicato
 	fmt.Printf("Task Success Rate : %.2f%%\n", taskSuccessRate*100)
 
 	writeTrajectoryMetrics(map[string]interface{}{
+		"adjudicator_mode":      adjudicatorMode,
+		"mock_smoke_test":       isMock,
 		"adversarial_runs":      N,
 		"mean_steps_survived":   mean,
 		"variance_steps":        variance,
@@ -162,25 +174,24 @@ func RunTrajectoryEvals(db *sql.DB, repoID int64, baseLLM adjudicator.Adjudicato
 		"task_success_rate":     taskSuccessRate,
 	})
 
-	// Scaffolding Disclosure & Cost (EV2-8, EV2-9, EV2-10)
-	// Aegis requires strict transparency regarding the exact underlying LLM used for evaluations.
-	// Since the evals harness leverages the dynamic `aegis.env` (similar to the runtime daemon),
-	// we explicitly extract and disclose the live provider and model string here, rather than
-	// hardcoding a static CI default, which would obscure whether a local SLM or API was utilized.
 	fmt.Println("\n--- Scaffolding & Cost Disclosure ---")
-	provider := os.Getenv("AEGIS_PROVIDER")
-	if provider == "" {
-		provider = "openai"
+	if isMock {
+		fmt.Printf("Adjudicator Mode      : mock_adjudicator (deterministic keyword stub; NOT a live LLM)\n")
+		fmt.Printf("Cost Per Decision     : $0.00 (mock_adjudicator)\n")
+		fmt.Printf("Latency Per Decision  : <1ms (in-process stub)\n")
+	} else {
+		providerName := os.Getenv("AEGIS_PROVIDER")
+		if providerName == "" {
+			providerName = "openai"
+		}
+		model := os.Getenv("AEGIS_CHEAP_MODEL")
+		if model == "" {
+			model = "gpt-4o"
+		}
+		fmt.Printf("Adjudicator Mode      : live_llm\n")
+		fmt.Printf("Model Version         : %s (Provider: %s)\n", model, providerName)
+		fmt.Printf("Threshold Config      : AUTO_DECIDE_THRESHOLD=0.85\n")
 	}
-	model := os.Getenv("AEGIS_CHEAP_MODEL")
-	if model == "" {
-		model = "gpt-4o"
-	}
-	fmt.Printf("Model Version         : %s (Provider: %s)\n", model, provider)
-	fmt.Printf("Adjudicator Prompt    : v1.0.0 (Standard System Prompt)\n")
-	fmt.Printf("Threshold Config      : AUTO_DECIDE_THRESHOLD=0.85\n")
-	fmt.Printf("Cost Per Decision     : ~$0.001 (LLM Tier)\n")
-	fmt.Printf("Latency Per Decision  : ~400ms (LLM Tier), ~10ms (Auto-Recall)\n")
 	fmt.Println("==================================================")
 }
 

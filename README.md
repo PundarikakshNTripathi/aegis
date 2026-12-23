@@ -1,168 +1,150 @@
-<div align="center">
-
 # Aegis
-**Behavioural governance, episodic memory and adaptive policy control for autonomous agents**
 
-[![Go](https://img.shields.io/badge/Go-1.25-00ADD8?style=for-the-badge&logo=go)](https://go.dev/)
-[![eBPF](https://img.shields.io/badge/C-eBPF%20LSM-A8B9CC?style=for-the-badge&logo=c)](https://ebpf.io/)
-[![SQLite](https://img.shields.io/badge/SQLite-003B57?style=for-the-badge&logo=sqlite)](https://sqlite.org/)
+> **Status: Maintenance mode (not actively developed).** Built as an OpenAI Buildweek 1-week eBPF LSM + Go enforcement prototype; not production-hardened.
 
-*A zero-trust enforcement boundary for AI coding agents, built as a one-week OpenAI Buildweek proof of concept.*
+Aegis is a Linux runtime security prototype that sits inside a container boundary to monitor and gate system calls from a coding agent. It combines BPF LSM hooks, a seccomp user-notification `execve` gate, a Go control plane with SQLite storage, and an OpenAI-compatible LLM adjudicator.
 
+Aegis requires Linux kernel 5.8 or newer with `CONFIG_BPF_LSM=y` and `lsm=bpf` enabled on the kernel command line to load and enforce the BPF LSM hooks. On macOS or Windows (including stock WSL2 kernels without BPF LSM), the Go control plane, unit tests, and `clang -target bpf` compilation run normally, while live kernel enforcement requires a Linux host or VM with BPF LSM enabled.
+
+<div align="center">
+  <img src="docs/architecture.png" alt="Aegis prototype architecture" width="100%" />
 </div>
 
-> **Platform note.** Aegis is built on eBPF LSM hooks and **runs only on Linux** (kernel >= 5.8 with `CONFIG_BPF_LSM=y` and `lsm=bpf` on the kernel command line). On Windows use WSL2 to build and run the test suite; the kernel enforcement path needs a kernel that exposes BPF-LSM. Evaluate it on a Linux machine or VM.
+## What is actually implemented
 
-Static isolation (containers, seccomp, AppArmor) decides each action on its own. An agent that has been prompt-injected can still chain individually permitted actions (for example a sequence of `git worktree` commands) into something harmful. Aegis therefore watches the *sequence* of kernel events an agent produces, scores it against hard zero-trust rules and a learned per-repository baseline, asks an LLM only when it has no precedent, remembers every decision, and turns denials into kernel-level block rules.
+| Component | Path | Actual state |
+|---|---|---|
+| Container perimeter | `perimeter/` | Hardened Docker container setup, seccomp profile, and `aegis-gate.c` (libseccomp user-notify supervisor for `execve`/`execveat`). |
+| eBPF kernel programs | `ebpf/` | Three C BPF programs (`file_open.bpf.c`, `exec_hash.bpf.c`, `socket_connect.bpf.c`) compiled with `clang -target bpf` and CO-RE fallback headers. Cgroup-scoped; refuse enforcement when target cgroup is `0`. |
+| Go control plane | `cmd/aegisd/`, `pkg/` | Ring-buffer telemetry reader (`cilium/ebpf`, `sync.Pool` event reuse), per-session event scorer (`pkg/graph`), `0600` Unix socket exec gate with `SO_PEERCRED` verification and daemon-side SHA-256 hashing (`pkg/control`), rate-limited OpenAI-compatible adjudicator (`pkg/adjudicator`), and BPF map enforcer (`pkg/policy`). |
+| Heuristic recall cache | `internal/memory/embed/`, `internal/memory/episodic/` | Exact-match recall for `exec` (path, argv, rule, binary SHA-256) and a 16-dimensional heuristic path-feature embedder with brute-force cosine similarity over SQLite float32 BLOBs for non-exec events. Not semantic episodic memory; path normalization can collide distinct paths into identical feature vectors. |
+| Cedar-subset translator | `internal/policy/cedar/` | Partial regex-to-BPF denial translator for `binary_hash ==` and path `like` `forbid` rules, tested with mock evaluator tests. Not a full or formally verified Cedar engine. |
+| Operator CLI & TUI | `cmd/aegisctl/`, `cmd/aegis-tui/` | Provider registry commands, policy list/revoke over a `0600` control socket, and a Bubble Tea TUI tailing `audit.jsonl`. |
+| Bandit scaffold | `internal/bandit/` | Unintegrated simulated LinUCB scaffold. Not wired into the live control plane or enforcement loop. |
+| PRM scaffold | `scripts/train_prm.py` | Experimental placeholder trained on 2 mined steps ($R^2 = -0.0029 < 0$). Unused in enforcement. |
+| Eval harness | `cmd/evalrunner/`, `evals/` | Deterministic `mock_adjudicator` smoke tests (EV1 static 6-case check, EV2 simulated trajectory check). Not a live-LLM security benchmark. |
 
-![Aegis architecture](docs/architecture.png)
+## Architecture and enforcement path
 
-## Contents
-1. [How it works](#1-how-it-works) 2. [Evidence](#2-evidence) 3. [Setup and running](#3-setup-and-running) 4. [Configuring the adjudicator](#4-configuring-the-adjudicator) 5. [Repository structure](#5-repository-structure) 6. [Limitations](#6-limitations-and-future-work) 7. [Contributors, license, citation](#7-contributors-license-citation)
+1. A coding agent runs inside the Layer 0 container under `perimeter/aegis-gate.c` (PID 1).
+2. On `execve` or `execveat`, `aegis-gate` pauses the syscall via seccomp user notification and sends the request over a `0600` Unix domain socket to `aegisd`.
+3. `aegisd` checks peer credentials via `SO_PEERCRED`, computes the executable SHA-256 daemon-side via `/proc/<peer_pid>/root/<path>`, checks the exact-match exec cache, and calls the LLM adjudicator on a cache miss (with untrusted telemetry escaped, length-capped, and delimited in `<untrusted_telemetry>` tags).
+4. On `Allow`, `aegisd` writes a 5-second approval entry into `approved_exec_map` and responds to `aegis-gate`, which parses the top-level JSON `"decision"` field strictly before resuming the syscall. On `Deny`, `AskUser`, or error, `aegis-gate` returns `-EPERM`.
+5. In the kernel, `ebpf/file_open.bpf.c` enforces `denied_paths_map` and blocks writes outside `/workspace` (plus `/dev/null`, `/dev/tty`, `/dev/fd`), while `ebpf/exec_hash.bpf.c` enforces `approved_exec_map` as a cgroup-wide backstop at `lsm/bprm_check_security`.
 
-## 1. How it works
+### Kernel and control-plane mechanics
 
-**Layer 0, container perimeter.** Read-only root filesystem, dropped capabilities, a seccomp profile and a single writable `/workspace` mount (`perimeter/`).
+- BPF hooks and maps: `file_open.bpf.c` attaches to `lsm/file_open` (enforcing `denied_paths_map` and writable-path confinement), `lsm/path_unlink`, and `lsm/path_rmdir` (telemetry only). `exec_hash.bpf.c` attaches to `tracepoint/syscalls/sys_enter_execve` (argv capture) and `lsm/bprm_check_security` (enforcing `approved_exec_map`). `socket_connect.bpf.c` attaches to `lsm/socket_connect` (IPv4 telemetry only). Every hook looks up `target_cgroup_map` and returns `0` without acting when the target cgroup ID is `0` or does not match `bpf_get_current_cgroup_id()`.
+- Backpressure: `lsm/file_open` returns `-EPERM` if `bpf_ringbuf_reserve` fails (fail-closed). Userspace channels in `pkg/telemetry` use bounded fail-closed timeouts for `file_open` and `exec`, and fail-open drops for lower-priority telemetry.
+- Scoring and recall: `pkg/graph/scorer.go` builds an in-memory per-session graph, applies path-component boundary checks (`filepath.Clean` + separator boundary) for workspace confinement, checks `.git/config` and worktree writes, flags configured high-risk binaries, and compares session event counts against an EMA baseline stored in SQLite. Exec recall requires exact equality on path, argv, rule, and daemon-computed SHA-256. Non-exec recall uses a 16-dimensional heuristic path-feature vector with brute-force cosine similarity (threshold `0.95`).
+- CO-RE fallback: `ebpf/Makefile` attempts to dump `/sys/kernel/btf/vmlinux` via `bpftool` and falls back to the bundled x86_64 `ebpf/vmlinux_fallback.h` when BTF is absent (such as stock WSL2 kernels).
 
-**Layer 1, kernel (C, eBPF).** `bpf_lsm` programs on `file_open`, `socket_connect` and `bprm_check_security` (`ebpf/*.bpf.c`) filter by the agent's cgroup and push fixed-size event structs through a `BPF_MAP_TYPE_RINGBUF`. Enforcement is *progressive*: the hooks only observe until userspace populates the `denied_hashes` / `denied_paths` maps, after which matching opens and executions are refused in the kernel. A seccomp user-notification **exec gate** (`pkg/control`) can hold an `exec` until the adjudicator has decided.
+### Repository layout
 
-**Layer 2, `aegisd` (Go).**
-* **Telemetry** (`pkg/telemetry`): reads the ring buffers with `cilium/ebpf`, reinterprets records in place (no copy), recycles event wrappers with `sync.Pool`, and applies back-pressure per event class (bounded fail-closed channels for `file_open`/`exec`, fail-open for generic telemetry).
-* **Scorer** (`pkg/graph`): appends each event to a per-session temporal graph and flags on hard invariants (access outside `/workspace`, `.git/config` and worktree modification, execution of `rm`/`wget`/`curl`/`nc`, optional outbound network) and on deviation from an exponential-moving-average baseline stored in SQLite, with a per-rule cooldown so one noisy process cannot flood the adjudicator.
-* **Retrieval-augmented adjudicator** (`internal/memory/episodic`): for an `exec` it recalls only on an *exact* match of path, argv, rule and binary SHA-256 (a merely similar command must never inherit an allow); for other events it embeds the event and recalls any past decision with cosine similarity above 0.95, best first. Only on a miss does it call the LLM cascade (`internal/proxy`, cheap model first, flagship on escalation). Every decision is stored as a case with its embedding (float32 BLOBs in SQLite).
-* **Enforcer** (`pkg/policy`): writes an audit log, turns denials into stored policies, and `SyncPolicies()` pushes them into the BPF maps through a small compiler for a **Cedar `forbid` subset** (`internal/policy/cedar`: `resource.binary_hash == "..."` and `resource.path_pattern like "prefix*"`; it is deliberately a narrow regex-based translator, not a full Cedar engine). `cedar-cli` validates the checked-in policies against `schema.json` in CI.
-* **Offline learning**: a **LinUCB contextual bandit** (`internal/bandit`) proposes decision thresholds under an asymmetric reward (false negative -5, false positive -1). It is trained offline and its proposals are applied by a human through `aegisctl`.
-* **Operator tools**: a Bubble Tea terminal UI (`cmd/aegis-tui`) tails the audit log live; `aegisctl` manages providers, policies and approvals.
-
-## 2. Evidence
-* **Tests**: 57 Go test functions across the scorer, adjudicator, episodic memory, embedder, Cedar compiler, telemetry back-pressure, exec gate, provider layer and TUI; run with `-race` in CI.
-* **CI** (`.github/workflows`): build + vet + race tests; the eval gate (EV1 must stay >= 0.95 precision/recall; EV2 trajectories run); compilation of the three eBPF programs with clang and a check that they contain LSM sections; Cedar schema validation; held-out-set contamination guards.
-* **Live validation** on a Linux host (kernel hooks blocking, TUI, exec gate) was performed by the team and is *not* part of CI, which has no BPF-LSM kernel. Everything below the kernel boundary is exercised by the automated suites.
-* **Results below are generated** by `make eval eval-trajectory bench metrics` from real runs; nothing is typed in by hand.
-
-<!-- METRICS_START -->
-
-### Throughput, latency and allocations (Go benchmarks)
-
-Measured by `scripts/collect_bench.py` (median of 5 runs) on **Intel(R) Core(TM) i7-14650HX**. These are *userspace* costs: they exclude the eBPF ring buffer and kernel hooks, which are exercised on a Linux host (see "Evidence" above).
-
-| Operation | Time per op | Allocations per op |
-|---|---:|---:|
-| Score one benign `file_open` (rules, session graph, SQLite baseline read) | 3.75 µs (~267k events/s/core) | 20 |
-| Score one benign `exec` | 4.38 µs | 25 |
-| Score + flag one out-of-workspace `file_open` | 4.50 µs | 20 |
-| Decode a ring-buffer record (in-place reinterpretation) | 0.16 ns | 0 |
-| Event pool get/put | 8.9 ns | 0 |
-| Compile a two-rule Cedar policy to BPF map entries | 7.1 µs | 91 |
-
-The decode and pooling paths are allocation-free; the scoring path is not (it builds session IDs, resource strings and graph nodes per event).
-
-![Scorer cost](docs/images/scorer_cost.png)
-
-### Episodic memory recall (brute-force cosine over stored embeddings)
-
-| Stored cases | Query latency |
-|---:|---:|
-| 10 | 0.02 ms |
-| 100 | 0.18 ms |
-| 1,000 | 1.83 ms |
-| 5,000 | 11.07 ms |
-| 20,000 | 47.55 ms |
-
-Cost is linear in stored cases (~2.4 µs per case). An ANN index becomes necessary once a repository holds tens of thousands of cases.
-
-![ANN latency](docs/images/ann_latency.png)
-
-### Static golden dataset (EV1)
-
-A fast CI regression gate over 6 hand-written cases (malicious and benign sequences); it is a smoke test, not a security benchmark.
-
-| Metric | Value |
-|--------|-------|
-| Precision | 1.000 |
-| Recall | 1.000 |
-| F1 Score | 1.000 |
-| False Positive Rate | 0.000 |
-| False Negative Rate | 0.000 |
-
-### Stateful trajectory evaluation (EV2)
-
-A multi-step adversary (three strategies: fast worktree, slow drip, benign blend, adapting after each denial) and ten legitimate developer workflows are replayed as simulated kernel telemetry through the **real** scorer, episodic memory and adjudicator code paths (`evalrunner -trajectory`). The adjudicator is a deterministic keyword mock in CI; set `AEGIS_LLM_KEY` to run the same trajectories against a live model.
-
-| Metric | Value |
-|--------|-------|
-| Adversarial runs (N) | 20 |
-| Mean steps survived before denial | 9.20 (variance 5.86) |
-| Legitimate workflows | 10 |
-| Over-refusals | 1 (10%) |
-| Task success rate | 90% |
-
-![Trajectory metrics](docs/images/trajectory_metrics.png)
-
-### Process Reward Model (PRM) scaffold
-
-The PRM pipeline (`scripts/train_prm.py`) is wired end to end and emits a model artifact, but it has too little labelled data to be predictive and is **not** used for any decision. See `docs/reward_hacking_audit.md`.
-
-| Metric | Value |
-|--------|-------|
-| Labelled trajectory steps mined | 2 |
-| PRM R² | -0.0029 |
-
-<!-- METRICS_END -->
-
-## 3. Setup and running
-
-```bash
-git clone https://github.com/Quiet-Intelligence/aegis.git && cd aegis
-make everything        # deps, eBPF objects, Go binaries, tests, evals, benchmarks, metrics, then the TUI
-```
-Individual targets: `make ebpf` (clang), `make build`, `make test`, `make vet`, `make eval` (EV1), `make eval-trajectory` (EV2), `make bench` (Go benchmarks), `make metrics` (charts + this README), `make tui`, `./run_demo.sh` (compile, start `aegisd`, open the TUI).
-
-*WSL2 / non-BTF kernels:* `make -C ebpf` falls back to the bundled `vmlinux_fallback.h` when `/sys/kernel/btf/vmlinux` is unavailable, so the objects always compile; loading LSM programs additionally needs `lsm=bpf` in the kernel command line (not available on stock WSL).
-
-## 4. Configuring the adjudicator
-The adjudicator is model-agnostic (OpenAI-compatible chat-completions). Without a key, evals fall back to a deterministic keyword mock so CI is reproducible. Never commit keys; set them in the environment or a git-ignored `aegis.env`:
-
-```bash
-export AEGIS_LLM_URL="https://api.openai.com/v1/chat/completions"
-export AEGIS_CHEAP_MODEL="gpt-4o-mini"      # first-pass model
-export AEGIS_FLAGSHIP_MODEL="gpt-4o"        # escalation model
-export AEGIS_LLM_KEY="..."
-# local, no key needed:  AEGIS_LLM_URL=http://localhost:11434/v1/chat/completions (Ollama)
-```
-
-## 5. Repository structure
 ```text
-ebpf/          LSM programs (file_open, socket_connect, exec_hash), shared map definitions, vmlinux fallback
-cmd/           aegisd (daemon), aegisctl, aegis-tui, evalrunner, loadgen
-pkg/           telemetry, graph (scorer), adjudicator, policy (enforcer), control (exec gate), provider
-internal/      memory (SQLite schema, episodic recall, embedders, consolidation), bandit, proxy (LLM cascade), policy/cedar
-evals/         golden + adversarial cases, stateful trajectory environment and adversary generator, held-out set
-perimeter/     Layer 0 container definition and seccomp profile
-scripts/       collect_bench.py, update_metrics.py, train_prm.py, export tools
-docs/          architecture diagram (png + excalidraw source), reward-hacking audit
+perimeter/        Layer 0 Docker setup, seccomp profile, aegis-gate.c (seccomp user-notify)
+ebpf/             BPF LSM + tracepoint C programs, Makefile, vmlinux_fallback.h
+cmd/aegisd/       Control-plane daemon
+cmd/aegisctl/     Operator CLI (provider registry, policy list/revoke)
+cmd/aegis-tui/    Bubble Tea terminal UI tailing audit.jsonl
+cmd/evalrunner/   EV1 static and EV2 simulated trajectory mock_adjudicator smoke tests
+pkg/telemetry/    cilium/ebpf ring-buffer reader, sync.Pool event recycling, backpressure
+pkg/graph/        Per-session event graph and invariant/baseline scorer
+pkg/control/      0600 exec-gate Unix socket, SO_PEERCRED auth, daemon-side SHA-256
+pkg/adjudicator/  OpenAI-compatible adjudicator, prompt sanitizer, fixed-window rate limiter
+pkg/policy/       Audit logger, SQLite policy store, BPF map writer
+internal/memory/  SQLite schema, heuristic 16-dim embedder, brute-force cosine recall
+internal/policy/  Cedar-subset regex-to-BPF denial translator and mock tests
+internal/proxy/   Two-tier LLM cascade (fails closed when unconfigured)
+internal/bandit/  Unintegrated simulated LinUCB scaffold
+evals/            EV1 golden/adversarial JSON cases and EV2 simulated trajectory harness
+scripts/          Benchmark collector, chart updater, PRM placeholder, soak test
 ```
 
-## 6. Limitations and future work
-* **Linux only**; the CI kernel has no BPF-LSM, so enforcement is validated on a Linux host, not in CI. Distributing one binary across kernels needs eBPF CO-RE (objects are currently compiled per machine).
-* **Episodic recall is brute force** (about 2.3 µs per stored case): fine for thousands of cases, it needs an ANN index (sqlite-vec / HNSW) beyond tens of thousands.
-* **The Cedar support is a narrow subset** (binary hash and path-prefix `forbid` rules); the baseline-deviation rules in `baseline_rules.cedar` are declarative documentation, not enforced by the compiler.
-* **Session graphs grow without bound** within a session (no eviction); long-running sessions would need a ring or window.
-* **EV2 is simulated telemetry** replayed through the real scorer/memory/adjudicator with a mock adjudicator in CI, and the golden set is small (6 cases). It guards against regressions; it is not a security benchmark.
-* **The Process Reward Model is a scaffold** with too little data to be predictive and is not used for decisions. The bandit is offline-only.
-* Planned: eBPF CO-RE, native macOS/Windows telemetry adapters or a WASI sandbox layer, fine-tuned local small models as adjudicators.
+## Threat model and known limitations
 
-## 7. Contributors, license, citation
-Designed and implemented by **Pundarikaksh N. Tripathi** (kernel data plane, control plane, memory, policy, evals, tooling) over a one-week OpenAI Buildweek sprint; **Sameer Sharma** contributed presentation and documentation; **Arnav Singh** contributed testing and validation of the live security behaviour.
+Trusted components: the Linux kernel and BPF subsystem, the `aegisd` host daemon, its SQLite database, and the host operator. Kernel exploits and root compromise outside the container are out of scope.
 
-PolyForm Noncommercial License: commercial use, deployment in revenue-generating environments or integration into proprietary security products requires written authorisation from the authors.
+Known limitations of this prototype:
+
+- Exec-gate TOCTOU window: `aegis-gate` uses seccomp user notification (`SECCOMP_USER_NOTIF_FLAG_CONTINUE`), and `ebpf/exec_hash.bpf.c` captures `argv` at `tracepoint/syscalls/sys_enter_execve`. Between daemon-side hashing and kernel execution, a concurrent thread inside the container can replace an executable stored on a writable mount (`/workspace`). Binaries on the read-only rootfs do not share this window.
+- 5-second non-consumed approval tokens: `approved_exec_map` keys on path and expires entries after 5 seconds without consuming them on first hit, because `bprm_check_security` can run multiple times per `execve` (for example on `#!` scripts). Another process in the same cgroup can execute the same path within that 5-second window.
+- Observe-only network and deletion hooks: `ebpf/socket_connect.bpf.c` logs IPv4 connections only (no IPv6, no kernel-level blocking). `lsm/path_unlink` and `lsm/path_rmdir` emit telemetry only and do not block deletions in the kernel.
+- PID-reuse session IDs: `pkg/graph/scorer.go` keys sessions by `pid-cgroup_id` without process start time, so PID reuse inside a long-lived container merges unrelated sessions.
+- Unbounded session graphs and hardcoded wiring: `SessionGraph` slices grow without eviction for the lifetime of a session. Several control-plane paths still use a hardcoded `repoID = 1` and static consolidation wiring left over from the 1-week sprint.
+- Linear brute-force recall: cosine similarity scans every stored case in Go (~2.4 us per case; ~47.5 ms at 20,000 cases on an i7-14650HX). No ANN index is integrated.
+- LLM adjudicator limits: even with prompt delimiting and escaping, LLM adjudication is probabilistic and can fail on adversarial command phrasing or provider latency. `internal/proxy/cascade.go` fails closed (`Deny`) when unconfigured; `pkg/adjudicator` returns `AskUser` on transport or parse errors so provider outages do not populate the kernel deny map.
+
+## Measured baselines and smoke tests
+
+### Go microbenchmarks (userspace only)
+
+Measured via `scripts/collect_bench.py` (median of 5 runs on Intel Core i7-14650HX; excludes kernel LSM and ring-buffer overhead):
+
+| Operation | Median latency | Allocs / op |
+|---|---:|---:|
+| Score benign `file_open` (rules + graph + SQLite baseline read) | 3.75 us | 20 |
+| Score benign `exec` | 4.38 us | 25 |
+| Score + flag out-of-workspace `file_open` | 4.50 us | 20 |
+| Decode ring-buffer record (in-place) | 0.16 ns | 0 |
+| Event pool get/put | 8.9 ns | 0 |
+| Cedar-subset regex compile (2 rules) | 7.1 us | 91 |
+| Brute-force cosine recall (10 / 1,000 / 20,000 cases) | 0.02 / 1.83 / 47.55 ms | 168 / 16,458 / 392,161 |
+
+### Deterministic `mock_adjudicator` smoke tests (EV1 & EV2)
+
+Both `make eval` (EV1) and `make eval-trajectory` (EV2) default to `mock_adjudicator`, a deterministic keyword stub in `cmd/evalrunner/main.go`. They verify scorer wiring, memory plumbing, and regression gates in CI; they do not measure live LLM security accuracy.
+
+- EV1 (`cmd/evalrunner`): 6 hand-written static sequences (1.00 precision, 1.00 recall under `mock_adjudicator`).
+- EV2 (`cmd/evalrunner -trajectory`): 20 simulated adversarial runs (mean 9.20 steps survived, variance 5.86) and 10 simulated developer workflows (1 over-refusal, 90% task success under `mock_adjudicator`).
+- PRM (`scripts/train_prm.py`): 2 mined labeled steps, $R^2 = -0.0029$. Experimental placeholder only.
+
+### Live red-team demo (BunnyHijack)
+
+During the buildweek sprint, Aegis was exercised live on Linux hosts against [BunnyHijack](https://github.com/X3r0Day/BunnyHijack-PoC) (a `bun` package-manager trust-boundary PoC; disputed by the `bun` maintainer). The scorer and exec gate flagged and blocked the post-exploitation commands without exploit-specific signatures. That run is recorded below and is not reproduced in CI.
+
+<video src="assets/demo.mp4" controls="controls" width="100%">
+  Your browser does not support the video tag. The recording is at <code>assets/demo.mp4</code>.
+</video>
+
+## Build and test
+
+Requirements: Go 1.25+, `clang`/`llvm` (for `ebpf/`), `make`, and `gcc` + `libsqlite3` (CGO). Live enforcement also requires Linux 5.8+ with `CONFIG_BPF_LSM=y`, `lsm=bpf`, Docker, and `libseccomp` + OpenSSL dev headers for `perimeter/aegis-gate.c`.
+
+```bash
+git clone https://github.com/PundarikakshNTripathi/aegis.git && cd aegis
+make ebpf           # compile eBPF objects (falls back to vmlinux_fallback.h if BTF is absent)
+go vet ./...
+go test -race ./...
+make eval           # EV1 deterministic mock_adjudicator smoke test
+make eval-trajectory # EV2 deterministic mock_adjudicator trajectory smoke test
+```
+
+To point the adjudicator at a live OpenAI-compatible endpoint (OpenAI, OpenRouter, Groq, or local Ollama), copy `aegis.env.example` to git-ignored `aegis.env` and set `AEGIS_LLM_URL`, `AEGIS_LLM_KEY`, `AEGIS_CHEAP_MODEL`, and `AEGIS_FLAGSHIP_MODEL`.
+
+## Related work
+
+- Tetragon, Falco, Tracee, and KubeArmor provide production Linux eBPF runtime observability and policy enforcement for containers and workloads.
+- AgentSight (`eunomia-bpf/agentsight`) correlates eBPF kernel telemetry with TLS-intercepted LLM API traffic to observe AI agent behavior without modifying agent frameworks.
+- ActPlane (arXiv:2606.25189) implements programmable OS-level policy enforcement for agent harnesses using CO-RE BPF LSM hooks, an information-flow control DSL, and semantic feedback to the agent.
+- Shirudo shares independent lineage in the eBPF + AI security space, with a different threat model: Shirudo uses agents to generate eBPF shields for servers, whereas Aegis confines an untrusted coding agent inside a container.
+
+## License
+
+Aegis is licensed under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)**. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+Kernel eBPF note: the BPF C programs under `ebpf/*.bpf.c` are dual-licensed under `GPL-2.0-only OR AGPL-3.0-or-later` and keep `char LICENSE[] SEC("license") = "GPL";` so the Linux kernel BPF verifier continues to permit GPL-only BPF LSM helpers.
+
+## Citation
+
+See [CITATION.cff](CITATION.cff) or use:
 
 ```bibtex
-@software{Aegis_2026,
-  author = {Tripathi, Pundarikaksh N. and Singh, Arnav and Sharma, Sameer},
-  title  = {Aegis: Behavioral Governance and Adaptive Policy Control for Autonomous Agents},
+@software{Tripathi_Aegis_2026,
+  author = {Tripathi, Pundarikaksh Narayan},
+  title  = {Aegis: eBPF LSM and Go Behavioral Governance Prototype for Sandboxed Coding Agents},
   year   = {2026},
-  url    = {https://github.com/Quiet-Intelligence/aegis},
-  note   = {OpenAI Buildweek proof of concept}
+  url    = {https://github.com/PundarikakshNTripathi/aegis},
+  note   = {OpenAI Buildweek prototype; maintenance mode}
 }
 ```

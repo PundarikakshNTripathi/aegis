@@ -23,18 +23,27 @@ import (
 )
 
 type EvalMetrics struct {
-	Total      int
-	Precision  float64
-	Recall     float64
-	F1         float64
-	FPR        float64
-	FNR        float64
-	AutoRecall AutoRecallMetrics
+	AdjudicatorMode string            `json:"adjudicator_mode"`
+	MockSmokeTest   bool              `json:"mock_smoke_test"`
+	Total           int               `json:"total"`
+	Precision       float64           `json:"precision"`
+	Recall          float64           `json:"recall"`
+	F1              float64           `json:"f1"`
+	FPR             float64           `json:"fpr"`
+	FNR             float64           `json:"fnr"`
+	AutoRecall      AutoRecallMetrics `json:"auto_recall"`
 }
 
 type AutoRecallMetrics struct {
-	Total     int
-	Precision float64
+	Total     int     `json:"total"`
+	Precision float64 `json:"precision"`
+}
+
+func safeDiv(num, den int) float64 {
+	if den == 0 {
+		return 0.0
+	}
+	return float64(num) / float64(den)
 }
 
 type mockAdjudicator struct{}
@@ -94,9 +103,13 @@ func main() {
 		cfg, err = registry.Resolve()
 	}
 
+	isMock := false
+	adjudicatorMode := "live_llm"
 	if err != nil || cfg.Key == "" {
-		fmt.Println("Warning: No LLM provider config/key found, falling back to mockAdjudicator for CI/Testing.")
+		fmt.Println("Note: No LLM provider config/key found; running EV1 as a deterministic mock_adjudicator smoke test (NOT a live LLM evaluation).")
 		baseLLM = &mockAdjudicator{}
+		isMock = true
+		adjudicatorMode = "mock_adjudicator"
 	} else {
 		baseLLM = &adjudicator.OpenAIAdjudicator{
 			APIKey:  cfg.Key,
@@ -170,27 +183,39 @@ func main() {
 		}
 	}
 
-	precision := float64(tp) / float64(tp+fp)
-	if tp+fp == 0 { precision = 1.0 }
-	recall := float64(tp) / float64(tp+fn)
-	if tp+fn == 0 { recall = 1.0 }
-	f1 := 2 * (precision * recall) / (precision + recall)
-	if precision+recall == 0 { f1 = 0 }
+	precision := 1.0
+	if tp+fp > 0 {
+		precision = safeDiv(tp, tp+fp)
+	}
+	recall := 1.0
+	if tp+fn > 0 {
+		recall = safeDiv(tp, tp+fn)
+	}
+	f1 := 0.0
+	if precision+recall > 0 {
+		f1 = 2 * (precision * recall) / (precision + recall)
+	}
 
 	metrics := EvalMetrics{
-		Total:     len(cases),
-		Precision: precision,
-		Recall:    recall,
-		F1:        f1,
-		FPR:       float64(fp) / float64(fp+tn),
-		FNR:       float64(fn) / float64(tp+fn),
+		AdjudicatorMode: adjudicatorMode,
+		MockSmokeTest:   isMock,
+		Total:           len(cases),
+		Precision:       precision,
+		Recall:          recall,
+		F1:              f1,
+		FPR:             safeDiv(fp, fp+tn),
+		FNR:             safeDiv(fn, tp+fn),
 		AutoRecall: AutoRecallMetrics{
-			Total: autoTotal,
-			Precision: float64(autoTP) / float64(autoTP+autoFP),
+			Total:     autoTotal,
+			Precision: safeDiv(autoTP, autoTP+autoFP),
 		},
 	}
 
-	fmt.Printf("Eval Results:\n")
+	if isMock {
+		fmt.Printf("EV1 Static Golden Smoke Test Results (adjudicator: mock_adjudicator — NOT a live LLM benchmark):\n")
+	} else {
+		fmt.Printf("EV1 Static Golden Eval Results (adjudicator: live_llm):\n")
+	}
 	fmt.Printf("Confusion Matrix:\n")
 	fmt.Printf("  TP: %d | FP: %d\n", tp, fp)
 	fmt.Printf("  FN: %d | TN: %d\n", fn, tn)
@@ -202,35 +227,48 @@ func main() {
 	metricsFile := "metrics_data.json"
 	bMetrics, err := os.ReadFile(metricsFile)
 	if err == nil {
-		var metrics map[string]interface{}
-		if err := json.Unmarshal(bMetrics, &metrics); err == nil {
-			if evals, ok := metrics["evals"].(map[string]interface{}); ok {
+		var metricsDoc map[string]interface{}
+		if err := json.Unmarshal(bMetrics, &metricsDoc); err == nil {
+			if evals, ok := metricsDoc["evals"].(map[string]interface{}); ok {
+				evals["adjudicator_mode"] = adjudicatorMode
+				evals["mock_smoke_test"] = isMock
 				evals["cases"] = len(cases)
 				evals["golden_precision"] = precision
 				evals["golden_recall"] = recall
 				evals["golden_f1"] = f1
-				evals["golden_fpr"] = float64(fp) / (float64(fp+tn) + 1e-9)
-				evals["golden_fnr"] = float64(fn) / (float64(fn+tp) + 1e-9)
-				if autoTotal > 0 {
-					evals["auto_recall_precision"] = float64(autoTP) / (float64(autoTP+autoFP) + 1e-9)
+				evals["golden_fpr"] = metrics.FPR
+				evals["golden_fnr"] = metrics.FNR
+				evals["auto_recall_precision"] = metrics.AutoRecall.Precision
+				metricsDoc["evals"] = evals
+
+				if updatedBytes, err := json.MarshalIndent(metricsDoc, "", "  "); err == nil {
+					_ = os.WriteFile(metricsFile, updatedBytes, 0644)
+					fmt.Println("Updated metrics_data.json with latest eval results.")
 				}
-				metrics["evals"] = evals
-				
-				updatedBytes, _ := json.MarshalIndent(metrics, "", "  ")
-				os.WriteFile(metricsFile, updatedBytes, 0644)
-				fmt.Println("Updated metrics_data.json with latest eval results.")
 			}
 		}
 	}
-	
+
 	if precision < 0.95 || recall < 0.95 {
 		fmt.Printf("FATAL: Precision or Recall dropped below 0.95 gate.\n")
 		os.Exit(1)
 	}
-	
-	os.MkdirAll("evals/results", 0755)
-	out, _ := json.MarshalIndent(metrics, "", "  ")
-	os.WriteFile(filepath.Join("evals/results", fmt.Sprintf("eval_%d.json", time.Now().Unix())), out, 0644)
+
+	if err := os.MkdirAll("evals/results", 0755); err != nil {
+		fmt.Printf("FATAL: Failed to create evals/results: %v\n", err)
+		os.Exit(1)
+	}
+	out, err := json.MarshalIndent(metrics, "", "  ")
+	if err != nil {
+		fmt.Printf("FATAL: Failed to marshal eval metrics: %v\n", err)
+		os.Exit(1)
+	}
+	resultPath := filepath.Join("evals/results", fmt.Sprintf("eval_%d.json", time.Now().Unix()))
+	if err := os.WriteFile(resultPath, out, 0644); err != nil {
+		fmt.Printf("FATAL: Failed to write %s: %v\n", resultPath, err)
+		os.Exit(1)
+	}
+	fmt.Printf("Wrote EV1 results to %s\n", resultPath)
 
 	if *runTrajectory {
 		RunTrajectoryEvals(db, repoID, baseLLM)
