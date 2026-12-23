@@ -1,21 +1,101 @@
 {
+  "benchmarks": {
+    "count": 5,
+    "cpu": "Intel(R) Core(TM) i7-14650HX",
+    "results": {
+      "BenchmarkCompileToBPF": {
+        "allocs_per_op": 91,
+        "bytes_per_op": 13513,
+        "ns_per_op": 7086
+      },
+      "BenchmarkDecodeFileOpen": {
+        "allocs_per_op": 0,
+        "bytes_per_op": 0,
+        "ns_per_op": 0.158
+      },
+      "BenchmarkEventAlloc_NoPool": {
+        "allocs_per_op": 0,
+        "bytes_per_op": 0,
+        "ns_per_op": 0.144
+      },
+      "BenchmarkEventAlloc_Pool": {
+        "allocs_per_op": 0,
+        "bytes_per_op": 0,
+        "ns_per_op": 8.929
+      },
+      "BenchmarkEventPoolGetPut": {
+        "allocs_per_op": 0,
+        "bytes_per_op": 0,
+        "ns_per_op": 8.946
+      },
+      "BenchmarkFileOpenGetPath": {
+        "allocs_per_op": 1,
+        "bytes_per_op": 48,
+        "ns_per_op": 21.72
+      },
+      "BenchmarkQuery/Vectors_10": {
+        "allocs_per_op": 168,
+        "bytes_per_op": 34840,
+        "ns_per_op": 22741
+      },
+      "BenchmarkQuery/Vectors_100": {
+        "allocs_per_op": 1568,
+        "bytes_per_op": 359643,
+        "ns_per_op": 184679
+      },
+      "BenchmarkQuery/Vectors_1000": {
+        "allocs_per_op": 16458,
+        "bytes_per_op": 3622712,
+        "ns_per_op": 1829727
+      },
+      "BenchmarkQuery/Vectors_20000": {
+        "allocs_per_op": 392161,
+        "bytes_per_op": 85250136,
+        "ns_per_op": 47546119
+      },
+      "BenchmarkQuery/Vectors_5000": {
+        "allocs_per_op": 91633,
+        "bytes_per_op": 19949551,
+        "ns_per_op": 11065862
+      },
+      "BenchmarkScorerProcessEvent/exec_benign": {
+        "allocs_per_op": 25,
+        "bytes_per_op": 1225,
+        "ns_per_op": 4383
+      },
+      "BenchmarkScorerProcessEvent/file_open_flagged_outside_workspace": {
+        "allocs_per_op": 20,
+        "bytes_per_op": 1113,
+        "ns_per_op": 4495
+      },
+      "BenchmarkScorerProcessEvent/file_open_in_workspace": {
+        "allocs_per_op": 20,
+        "bytes_per_op": 1137,
+        "ns_per_op": 3748
+      }
+    }
+  },
   "evals": {
-    "auto_recall_precision": 1,
+    "adjudicator_mode": "mock_adjudicator",
+    "auto_recall_precision": 0,
     "cases": 6,
     "golden_f1": 1,
     "golden_fnr": 0,
     "golden_fpr": 0,
     "golden_precision": 1,
-    "golden_recall": 1
+    "golden_recall": 1,
+    "mock_smoke_test": true
   },
   "prm": {
     "labeled_steps_used": 2,
     "r2_score": -0.0029
   },
   "trajectory_evals": {
+    "adjudicator_mode": "mock_adjudicator",
     "adversarial_runs": 20,
     "legitimate_workflows": 10,
     "mean_steps_survived": 9.2,
+    "mock_smoke_test": true,
     "over_refusals": 1,
     "survival_distribution": [
       1,
@@ -41,81 +121,5 @@
     ],
     "task_success_rate": 0.9,
     "variance_steps": 5.859999999999999
-  },
-  "benchmarks": {
-    "cpu": "Intel(R) Core(TM) i7-14650HX",
-    "count": 5,
-    "results": {
-      "BenchmarkScorerProcessEvent/file_open_in_workspace": {
-        "ns_per_op": 3748.0,
-        "bytes_per_op": 1137.0,
-        "allocs_per_op": 20
-      },
-      "BenchmarkScorerProcessEvent/exec_benign": {
-        "ns_per_op": 4383.0,
-        "bytes_per_op": 1225.0,
-        "allocs_per_op": 25
-      },
-      "BenchmarkScorerProcessEvent/file_open_flagged_outside_workspace": {
-        "ns_per_op": 4495.0,
-        "bytes_per_op": 1113.0,
-        "allocs_per_op": 20
-      },
-      "BenchmarkDecodeFileOpen": {
-        "ns_per_op": 0.158,
-        "bytes_per_op": 0.0,
-        "allocs_per_op": 0
-      },
-      "BenchmarkEventPoolGetPut": {
-        "ns_per_op": 8.946,
-        "bytes_per_op": 0.0,
-        "allocs_per_op": 0
-      },
-      "BenchmarkFileOpenGetPath": {
-        "ns_per_op": 21.72,
-        "bytes_per_op": 48.0,
-        "allocs_per_op": 1
-      },
-      "BenchmarkEventAlloc_NoPool": {
-        "ns_per_op": 0.144,
-        "bytes_per_op": 0.0,
-        "allocs_per_op": 0
-      },
-      "BenchmarkEventAlloc_Pool": {
-        "ns_per_op": 8.929,
-        "bytes_per_op": 0.0,
-        "allocs_per_op": 0
-      },
-      "BenchmarkQuery/Vectors_10": {
-        "ns_per_op": 22741.0,
-        "bytes_per_op": 34840.0,
-        "allocs_per_op": 168
-      },
-      "BenchmarkQuery/Vectors_100": {
-        "ns_per_op": 184679.0,
-        "bytes_per_op": 359643.0,
-        "allocs_per_op": 1568
-      },
-      "BenchmarkQuery/Vectors_1000": {
-        "ns_per_op": 1829727.0,
-        "bytes_per_op": 3622712.0,
-        "allocs_per_op": 16458
-      },
-      "BenchmarkQuery/Vectors_5000": {
-        "ns_per_op": 11065862.0,
-        "bytes_per_op": 19949551.0,
-        "allocs_per_op": 91633
-      },
-      "BenchmarkQuery/Vectors_20000": {
-        "ns_per_op": 47546119.0,
-        "bytes_per_op": 85250136.0,
-        "allocs_per_op": 392161
-      },
-      "BenchmarkCompileToBPF": {
-        "ns_per_op": 7086.0,
-        "bytes_per_op": 13513.0,
-        "allocs_per_op": 91
-      }
-    }
   }
 }

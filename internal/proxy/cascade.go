@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"aegis/pkg/adjudicator"
@@ -53,5 +54,6 @@ func (c *RLMCascade) Adjudicate(ctx context.Context, repoID int64, event graph.F
 		return c.FlagshipLLM.Adjudicate(ctx, repoID, event)
 	}
 
-	return adjudicator.DecisionAllow, "No models configured in RLM Cascade", nil
+	// Fail closed when no adjudicator tier is configured.
+	return adjudicator.DecisionDeny, "no models configured in RLM cascade; failing closed", errors.New("no models configured in RLM cascade")
 }

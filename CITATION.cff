@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+title: "Aegis: eBPF LSM and Go Behavioral Governance Prototype for Sandboxed Coding Agents"
+message: "If you reference this prototype or its evaluation notes, please cite it using the metadata below."
+type: software
+authors:
+  - family-names: "Tripathi"
+    given-names: "Pundarikaksh Narayan"
+    alias: "PundarikakshNTripathi"
+repository-code: "https://github.com/PundarikakshNTripathi/aegis"
+url: "https://github.com/PundarikakshNTripathi/aegis"
+license: "AGPL-3.0-or-later"
+version: "0.1.0"
+date-released: "2026-12-23"
+keywords:
+  - ebpf
+  - bpf-lsm
+  - seccomp
+  - coding-agents
+  - runtime-security

@@ -4,8 +4,11 @@ package control
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -48,8 +51,10 @@ type ExecGateServer struct {
 
 // StartExecGate starts a newline-delimited JSON server on a unix socket.
 // The containing directory is bind-mounted into the agent container.
+// Socket permissions are restricted to 0600 (owner-only) and each connection
+// is authenticated with SO_PEERCRED.
 func StartExecGate(ctx context.Context, socketPath string, adj adjudicator.Adjudicator, enforcer *policy.Enforcer, repoID int64) (*ExecGateServer, error) {
-	if err := os.MkdirAll(filepath.Dir(socketPath), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(socketPath), 0700); err != nil {
 		return nil, err
 	}
 	_ = os.Remove(socketPath)
@@ -57,9 +62,9 @@ func StartExecGate(ctx context.Context, socketPath string, adj adjudicator.Adjud
 	if err != nil {
 		return nil, err
 	}
-	// The socket only accepts adjudication requests. Container processes
-	// need write access; policy mutations remain inside aegisd.
-	if err := os.Chmod(socketPath, 0666); err != nil {
+	// Restrict the exec-gate socket to the daemon owner (UID 0 under sudo aegisd
+	// or the test runner UID). Peer UID is also checked via SO_PEERCRED.
+	if err := os.Chmod(socketPath, 0600); err != nil {
 		ln.Close()
 		return nil, err
 	}
@@ -93,29 +98,54 @@ func (s *ExecGateServer) serve(ctx context.Context, socketPath string) {
 
 func (s *ExecGateServer) handle(conn net.Conn) {
 	_ = conn.SetDeadline(deadlineFromNow())
+
+	cred, err := getPeerCred(conn)
+	if err != nil {
+		json.NewEncoder(conn).Encode(ExecResponse{Decision: adjudicator.DecisionDeny, Rationale: "peer credential verification failed: " + err.Error()})
+		return
+	}
+	expectedUID := uint32(os.Geteuid())
+	if cred.UID != expectedUID {
+		json.NewEncoder(conn).Encode(ExecResponse{Decision: adjudicator.DecisionDeny, Rationale: fmt.Sprintf("unauthorized peer uid %d (expected %d)", cred.UID, expectedUID)})
+		return
+	}
+
 	var req ExecRequest
 	if err := json.NewDecoder(bufio.NewReader(conn)).Decode(&req); err != nil {
 		json.NewEncoder(conn).Encode(ExecResponse{Decision: adjudicator.DecisionDeny, Rationale: "invalid gate request: " + err.Error()})
 		return
 	}
-	if strings.TrimSpace(req.Path) == "" {
-		json.NewEncoder(conn).Encode(ExecResponse{Decision: adjudicator.DecisionDeny, Rationale: "empty executable path"})
+	cleanPath := filepath.Clean(strings.TrimSpace(req.Path))
+	if cleanPath == "" || !filepath.IsAbs(cleanPath) {
+		json.NewEncoder(conn).Encode(ExecResponse{Decision: adjudicator.DecisionDeny, Rationale: "empty or non-absolute executable path"})
 		return
 	}
-	if !validSHA256(req.SHA256) {
-		json.NewEncoder(conn).Encode(ExecResponse{Decision: adjudicator.DecisionDeny, Rationale: "missing or invalid executable SHA-256"})
+
+	// Never trust client-supplied SHA-256 hashes. Hash the target executable
+	// daemon-side via /proc/<peer_pid>/root/<path> (using the kernel-verified
+	// SO_PEERCRED PID so container mount namespaces resolve correctly), falling
+	// back to the host path when running in the same mount namespace.
+	//
+	// Remaining TOCTOU boundary: seccomp user-notify pauses before the kernel
+	// opens the binary for execve. For binaries stored on a writable mount
+	// (e.g. /workspace), another thread in the container could swap the file
+	// between daemon hashing and SECCOMP_USER_NOTIF_FLAG_CONTINUE. Binaries on
+	// the read-only rootfs are not subject to that race.
+	computedHash, err := hashExecutableForPeer(cred.PID, cleanPath)
+	if err != nil {
+		json.NewEncoder(conn).Encode(ExecResponse{Decision: adjudicator.DecisionDeny, Rationale: "daemon failed to hash executable: " + err.Error()})
 		return
 	}
 
 	ev := &telemetry.Event{Type: "exec", Exec: &telemetry.ExecEvent{Pid: uint32(req.PID), Argc: uint32(len(req.Argv))}}
-	copy(ev.Exec.Path[:], req.Path)
+	copy(ev.Exec.Path[:], cleanPath)
 	for i, arg := range req.Argv {
 		if i >= telemetry.MaxArgCount {
 			break
 		}
 		copy(ev.Exec.Args[i][:], arg)
 	}
-	parts := []string{req.Path}
+	parts := []string{cleanPath}
 	if len(req.Argv) > 1 {
 		parts = append(parts, req.Argv[1:]...)
 	}
@@ -126,13 +156,12 @@ func (s *ExecGateServer) handle(conn net.Conn) {
 		Context:    []*telemetry.Event{ev},
 		Rule:       "Synchronous command gate v2 (workspace writes allowed)",
 		Resource:   command,
-		BinaryHash: req.SHA256,
+		BinaryHash: computedHash,
 	}
 
 	var decision adjudicator.Decision
 	var rationale string
-	var err error
-	canonicalBash := req.Path == "/bin/bash" || req.Path == "/usr/bin/bash"
+	canonicalBash := cleanPath == "/bin/bash" || cleanPath == "/usr/bin/bash"
 	argvBash := len(req.Argv) > 0 && (req.Argv[0] == "/bin/bash" || req.Argv[0] == "/usr/bin/bash")
 	trustedBootstrap := req.Bootstrap && canonicalBash && argvBash
 	if trustedBootstrap {
@@ -151,7 +180,7 @@ func (s *ExecGateServer) handle(conn net.Conn) {
 	if decision == adjudicator.DecisionAllow {
 		approvalPath := req.RawPath
 		if approvalPath == "" {
-			approvalPath = req.Path
+			approvalPath = cleanPath
 		}
 		if err := s.enforcer.ApproveExec(approvalPath); err != nil {
 			decision = adjudicator.DecisionAskUser
@@ -160,6 +189,36 @@ func (s *ExecGateServer) handle(conn net.Conn) {
 	}
 	s.enforcer.Enforce(flagged, decision, rationale)
 	json.NewEncoder(conn).Encode(ExecResponse{Decision: decision, Rationale: rationale})
+}
+
+func hashExecutableForPeer(peerPID int32, cleanAbsPath string) (string, error) {
+	if peerPID > 0 {
+		procRootPath := filepath.Join(fmt.Sprintf("/proc/%d/root", peerPID), strings.TrimPrefix(cleanAbsPath, "/"))
+		if hash, err := sha256RegularFile(procRootPath); err == nil {
+			return hash, nil
+		}
+	}
+	return sha256RegularFile(cleanAbsPath)
+}
+
+func sha256RegularFile(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not a regular file", path)
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func validSHA256(value string) bool {

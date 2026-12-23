@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only OR AGPL-3.0-or-later
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
@@ -8,7 +9,7 @@
 #define AF_INET 2
 #endif
 
-char LICENSE[] SEC("license") = "Dual BSD/GPL";
+char LICENSE[] SEC("license") = "GPL";
 
 /**
  * @brief Config map to store the target cgroup ID to monitor.
@@ -57,7 +58,7 @@ int BPF_PROG(aegis_socket_connect, struct socket *sock, struct sockaddr *address
     u32 key = 0;
     u64 *target_cgroup_id = bpf_map_lookup_elem(&target_cgroup_map, &key);
 
-    if (!target_cgroup_id || *target_cgroup_id != current_cgroup_id) {
+    if (!target_cgroup_id || *target_cgroup_id == 0 || *target_cgroup_id != current_cgroup_id) {
         return 0;
     }
 

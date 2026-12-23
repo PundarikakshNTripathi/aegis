@@ -143,6 +143,169 @@ static int sha256_file(const char *path, char out[65]) {
     return 0;
 }
 
+static const char *skip_ws(const char *p) {
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    return p;
+}
+
+/*
+ * Parse a JSON string starting at *pp (which must point to '"').
+ * Writes the unescaped content into out (truncated safely if longer than cap-1)
+ * and advances *pp past the closing '"'. Returns 0 on success, -1 on syntax error.
+ */
+static int parse_json_string(const char **pp, char *out, size_t cap) {
+    const char *p = *pp;
+    if (*p != '"') return -1;
+    p++;
+    size_t len = 0;
+    while (*p && *p != '"') {
+        unsigned char c = (unsigned char)*p;
+        if (c < 0x20) return -1;
+        if (c == '\\') {
+            p++;
+            if (!*p) return -1;
+            char decoded;
+            switch (*p) {
+            case '"':  decoded = '"'; break;
+            case '\\': decoded = '\\'; break;
+            case '/':  decoded = '/'; break;
+            case 'b':  decoded = '\b'; break;
+            case 'f':  decoded = '\f'; break;
+            case 'n':  decoded = '\n'; break;
+            case 'r':  decoded = '\r'; break;
+            case 't':  decoded = '\t'; break;
+            case 'u':
+                /* Require 4 hex digits; emit placeholder if non-ASCII. */
+                for (int i = 1; i <= 4; i++) {
+                    char h = p[i];
+                    if (!((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F')))
+                        return -1;
+                }
+                p += 4;
+                decoded = '?';
+                break;
+            default:
+                return -1;
+            }
+            if (out && len + 1 < cap) out[len++] = decoded;
+            p++;
+        } else {
+            if (out && len + 1 < cap) out[len++] = (char)c;
+            p++;
+        }
+    }
+    if (*p != '"') return -1;
+    if (out && cap > 0) out[len] = '\0';
+    *pp = p + 1;
+    return 0;
+}
+
+static int skip_json_value(const char **pp, int depth);
+
+static int skip_json_value(const char **pp, int depth) {
+    if (depth > 16) return -1;
+    const char *p = skip_ws(*pp);
+    if (*p == '"') {
+        if (parse_json_string(&p, NULL, 0) < 0) return -1;
+        *pp = p;
+        return 0;
+    }
+    if (*p == '{') {
+        p = skip_ws(p + 1);
+        if (*p == '}') { *pp = p + 1; return 0; }
+        for (;;) {
+            if (parse_json_string(&p, NULL, 0) < 0) return -1;
+            p = skip_ws(p);
+            if (*p != ':') return -1;
+            p++;
+            if (skip_json_value(&p, depth + 1) < 0) return -1;
+            p = skip_ws(p);
+            if (*p == ',') { p = skip_ws(p + 1); continue; }
+            if (*p == '}') { *pp = p + 1; return 0; }
+            return -1;
+        }
+    }
+    if (*p == '[') {
+        p = skip_ws(p + 1);
+        if (*p == ']') { *pp = p + 1; return 0; }
+        for (;;) {
+            if (skip_json_value(&p, depth + 1) < 0) return -1;
+            p = skip_ws(p);
+            if (*p == ',') { p = skip_ws(p + 1); continue; }
+            if (*p == ']') { *pp = p + 1; return 0; }
+            return -1;
+        }
+    }
+    if (strncmp(p, "true", 4) == 0) { *pp = p + 4; return 0; }
+    if (strncmp(p, "false", 5) == 0) { *pp = p + 5; return 0; }
+    if (strncmp(p, "null", 4) == 0) { *pp = p + 4; return 0; }
+    if (*p == '-' || (*p >= '0' && *p <= '9')) {
+        if (*p == '-') p++;
+        if (!(*p >= '0' && *p <= '9')) return -1;
+        while (*p >= '0' && *p <= '9') p++;
+        if (*p == '.') {
+            p++;
+            if (!(*p >= '0' && *p <= '9')) return -1;
+            while (*p >= '0' && *p <= '9') p++;
+        }
+        if (*p == 'e' || *p == 'E') {
+            p++;
+            if (*p == '+' || *p == '-') p++;
+            if (!(*p >= '0' && *p <= '9')) return -1;
+            while (*p >= '0' && *p <= '9') p++;
+        }
+        *pp = p;
+        return 0;
+    }
+    return -1;
+}
+
+/*
+ * Strictly parse a top-level JSON object and return 1 iff it contains exactly
+ * one top-level "decision" key whose string value is exact "Allow".
+ * Rejects malformed JSON, duplicate "decision" keys, and spoofed substrings
+ * inside other fields such as "rationale".
+ */
+static int parse_allow_decision(const char *json) {
+    if (!json) return 0;
+    const char *p = skip_ws(json);
+    if (*p != '{') return 0;
+    p = skip_ws(p + 1);
+    if (*p == '}') return 0;
+
+    int decision_seen = 0;
+    int decision_allow = 0;
+
+    for (;;) {
+        char key[64] = {0};
+        if (parse_json_string(&p, key, sizeof(key)) < 0) return 0;
+        p = skip_ws(p);
+        if (*p != ':') return 0;
+        p = skip_ws(p + 1);
+
+        if (strcmp(key, "decision") == 0) {
+            if (decision_seen) return 0;
+            decision_seen = 1;
+            char val[32] = {0};
+            if (parse_json_string(&p, val, sizeof(val)) < 0) return 0;
+            decision_allow = (strcmp(val, "Allow") == 0);
+        } else {
+            if (skip_json_value(&p, 0) < 0) return 0;
+        }
+
+        p = skip_ws(p);
+        if (*p == ',') {
+            p = skip_ws(p + 1);
+            continue;
+        }
+        if (*p == '}') {
+            p = skip_ws(p + 1);
+            return (*p == '\0') && decision_seen && decision_allow;
+        }
+        return 0;
+    }
+}
+
 static int ask_aegisd(pid_t pid, const char *path, const char *raw_path, const char *sha256, char args[MAX_ARGS][MAX_ARG_LEN], int argc, int bootstrap, char *response, size_t response_cap) {
     const char *socket_path = getenv("AEGIS_EXEC_GATE_SOCKET");
     if (!socket_path) socket_path = "/run/aegis/exec-gate.sock";
@@ -191,7 +354,7 @@ static int ask_aegisd(pid_t pid, const char *path, const char *raw_path, const c
 
     if (!fgets(response, response_cap, io)) response[0] = '\0';
     fclose(io);
-    return strstr(response, "\"decision\":\"Allow\"") != NULL;
+    return parse_allow_decision(response);
 }
 
 static int install_filter_and_send(int sock) {
