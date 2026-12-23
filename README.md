@@ -1,4 +1,17 @@
+<div align="center">
+
 # Aegis
+
+**eBPF LSM, seccomp user-notify, and Go runtime governance prototype for sandboxed Linux coding agents**
+
+[![Linux eBPF](https://img.shields.io/badge/Linux-eBPF%20LSM-FCC624?style=flat-square&logo=linux&logoColor=black)](https://ebpf.io/)
+[![C](https://img.shields.io/badge/C-BPF%20%26%20Seccomp-A8B9CC?style=flat-square&logo=c&logoColor=black)](https://clang.llvm.org/)
+[![Go](https://img.shields.io/badge/Go-1.25-00ADD8?style=flat-square&logo=go&logoColor=white)](https://go.dev/)
+[![SQLite](https://img.shields.io/badge/SQLite-003B57?style=flat-square&logo=sqlite&logoColor=white)](https://sqlite.org/)
+[![Docker](https://img.shields.io/badge/Docker-2496ED?style=flat-square&logo=docker&logoColor=white)](https://docker.com/)
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL--3.0--or--later-A42E2B?style=flat-square&logo=gnu&logoColor=white)](LICENSE)
+
+</div>
 
 > [!IMPORTANT]
 > **Status: Maintenance mode (not actively developed).** Built as an OpenAI Buildweek 1-week eBPF LSM + Go enforcement prototype; not production-hardened.
